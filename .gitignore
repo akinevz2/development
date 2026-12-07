@@ -80,3 +80,6 @@ system/webuser/node_modules/
 system/webuser/dist/
 system/webuser/bin/
 system/webuser/
+
+# system/ holds the git worktree of the dots main branch; it is not a submodule
+/system/
