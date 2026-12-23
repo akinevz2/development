@@ -2,16 +2,24 @@
 # depot-flatten-trigger — automatic depot release machinery, fired by the
 # post-merge / post-rewrite / post-commit hooks of the ~/dots checkout.
 #
-# Guards (refuse outright, with a clear warning):
-#   a) ~/development exists and system/dots origin == ~/dots origin
-#   b) user is not "kine" → interactive confirm on /dev/tty; on refusal
-#      or no tty → clean no-op
+# Guard tiers (quiet for bystanders, loud only where it matters):
+#   1. no ~/development checkout  → silent log-only no-op for anyone but
+#      the anchor user ("kine" on the anchor ~/dots), who gets a loud
+#      warning — the anchor machine is expected to have development.
+#      Plain dots users never see an alarm for a missing development.
+#   2. development exists but misconfigured (system/dots missing, origin
+#      mismatch with ~/dots, or flatten-sync missing) → soft one-line
+#      warning: the optional development stage is not touched, dots work
+#      proceeds. Loud warning reserved for: user is kine AND dots is the
+#      anchor ~/dots AND misconfigured.
+#   3. correctly configured development → full pipeline for everyone.
+#      Non-kine users release to user-named branches: depot and
+#      development are pushed to `u/<user>` instead of main; no-op
+#      retries after fixing a failed test simply finish the release.
 #
-# Flow:
-#   quick pin-diff → run flatten-sync → run each *changed* submodule's
-#   tests/CI locally → all green: push depot + bump/push ~/development
-#   gitlink. Any red: print the repo URL and the one command to run to
-#   complete the release after fixing that submodule; nothing is pushed.
+# Flow: quick pin-diff → flatten-sync → local tests/CI of each *changed*
+# submodule → user confirm (non-kine, tty only) → push. Failures print
+# the repo URL and how to complete the release; nothing is pushed on red.
 #
 # All output also lands in ~/.local/state/depot-flatten.log.
 
@@ -31,8 +39,20 @@ DEPOT="$DEV/system/depot"
 LOGDIR="$HOME/.local/state"
 LOG="$LOGDIR/depot-flatten.log"
 LOCK="$LOGDIR/depot-flatten.lock"
-SYNC="$DEV/system/depot/scripts/flatten-sync.sh"
-DONE_CMD='cd ~/development/system/depot && make depot-flatten PUSH=1'
+SYNC="$DEPOT/scripts/flatten-sync.sh"
+
+user=$(id -un)
+anchor=0   # kine on the canonical ~/dots — only tier where loud is allowed
+[ "$user" = "kine" ] && { [ "$DOTS" = "$HOME/dots" ] || [ "$(readlink -f "$DOTS" 2>/dev/null)" = "$(readlink -f "$HOME/dots" 2>/dev/null)" ]; } && anchor=1
+branch="main"
+[ "$user" != "kine" ] && branch="u/$user"
+# how to finish a withheld release: anchor users use the classic make path;
+# everyone else re-fires the hook (pins unchanged → resume → push)
+if [ "$anchor" = 1 ]; then
+    DONE_CMD='cd ~/development/system/depot && make depot-flatten PUSH=1'
+else
+    DONE_CMD='cd ~/dots && git commit --allow-empty -m "depot release retry"'
+fi
 
 mkdir -p "$LOGDIR"
 cd "$DOTS" 2>/dev/null || exit 0
@@ -41,34 +61,55 @@ exec 9>"$LOCK"
 say()  { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$LOG"; }
 log()  { printf '%s\n' "$*" >> "$LOG"; }
 warn() { printf '%s\n' "$*" >&2;   printf '%s\n' "$*" >> "$LOG"; }
+# soft: terminal-visible but deliberately gentle; for the anchor user the
+# same condition escalates to warn() (loud).
+soft() {
+    if [ "$anchor" = 1 ]; then warn "$@"; else printf '%s\n' "$*" >&2; printf '%s\n' "$*" >> "$LOG"; fi
+}
 
 norm_url() {
-    # fold ssh:/https: URLs into a comparable host/path form
     printf '%s\n' "$1" \
         | sed -E 's#^(ssh://)?git@([^:/]+)[:/]#https://\2/#; s#^git@([^:/]+)[:/]#https://\1/#; s#^https?://##; s#\.git$##; s#/$##'
 }
 
+dev_ok() {
+    # 0 = configured; 1 = missing entirely; 2 = exists but misconfigured
+    [ -e "$DEV/.git" ] || return 1
+    [ -e "$DEV/system/dots/.git" ] || return 2
+    dots_url=$(norm_url "$(git -C "$DOTS" remote get-url origin 2>/dev/null)" 2>/dev/null)
+    devdots_url=$(norm_url "$(git -C "$DEV/system/dots" remote get-url origin 2>/dev/null)" 2>/dev/null)
+    [ -n "$dots_url" ] && [ "$dots_url" = "$devdots_url" ] || return 2
+    [ -x "$SYNC" ] || return 2
+    return 0
+}
+
 # ---------------------------------------------------------------- guards --
-if [ ! -d "$DEV/.git" ] || [ ! -e "$DEV/system/dots/.git" ]; then
-    warn "depot-flatten: $DEV (or $DEV/system/dots) is missing — the auto-sync needs the development checkout."
-    warn "depot-flatten: clone akinevz2/development there, or run '$DONE_CMD' manually."
+dev_ok; dev_state=$?
+if [ "$dev_state" = 1 ]; then
+    if [ "$anchor" = 1 ]; then
+        warn "depot-flatten: $DEV is missing — the anchor machine must have the development checkout."
+        warn "depot-flatten: git clone https://github.com/akinevz2/development.git $DEV"
+    else
+        log "$(date '+%F %T') no development checkout at $DEV — optional depot stage skipped"
+    fi
     exit 0
 fi
-dots_url=$(git -C "$DOTS" remote get-url origin 2>/dev/null) || dots_url=""
-dots_url=$(norm_url "$dots_url")
-devdots_url=$(git -C "$DEV/system/dots" remote get-url origin 2>/dev/null) || devdots_url=""
-devdots_url=$(norm_url "$devdots_url")
-if [ -z "$dots_url" ] || [ "$dots_url" != "$devdots_url" ]; then
-    warn "depot-flatten: REFUSING to sync — origin mismatch."
-    warn "  ~/dots                origin: ${dots_url:-<none>}"
-    warn "  $DEV/system/dots origin: ${devdots_url:-<none>}"
-    warn "This checkout does not track what development's system/dots tracks; fix the remote (or clone the right repo) first."
+if [ "$dev_state" = 2 ]; then
+    dots_url=$(git -C "$DOTS" remote get-url origin 2>/dev/null)
+    devdots_url=$(git -C "$DEV/system/dots" remote get-url origin 2>/dev/null)
+    soft "depot-flatten: development stage at $DEV is not configured for this checkout — skipping (your dots work is unaffected)."
+    if [ "$anchor" = 1 ]; then
+        soft "  ~/dots origin:                  ${dots_url:-<none>}"
+        soft "  $DEV/system/dots origin: ${devdots_url:-<none>}"
+    else
+        log "  dots origin:     ${dots_url:-<none>}"
+        log "  development origin: ${devdots_url:-<none>}"
+    fi
     exit 0
 fi
-[ -x "$SYNC" ] || warn "depot-flatten: $SYNC missing — run 'git pull' inside system/depot."
 
 # ------------------------------------------------------- quick pin check --
-bumping=$(python3 - "$DOTS" "$DEV/system/depot" <<'EOF'
+bumping=$(python3 - "$DOTS" "$DEPOT" <<'EOF'
 import configparser, subprocess, sys
 dots, depot = sys.argv[1], sys.argv[2]
 cp = configparser.ConfigParser(); cp.read(f"{dots}/.gitmodules")
@@ -83,23 +124,37 @@ for s in cp.sections():
 print(" ".join(changed))
 EOF
 ) || bumping=""
-[ -n "${bumping// /}" ] || { log "$(date '+%F %T') pins unchanged — noop"; exit 0; }
+[ -n "${bumping// /}" ] || {
+    # pins unchanged: nothing to sync, but an interrupted earlier release
+    # (commits present, push withheld after a failed test) still deserves
+    # to be finished once the fix is in
+    ahead=$(git -C "$DEPOT" log --oneline "origin/$branch..HEAD" 2>/dev/null | wc -l)
+    if [ "${DEPOT_FLATTEN_PUSH:-1}" = 1 ] && [ "$ahead" -gt 0 ] && [ "${DEPOT_FLATTEN_RESUME:-1}" = 1 ]; then
+        log "$(date '+%F %T') pins unchanged; resuming withheld release ($ahead unpushed commit(s) on $branch)"
+        releasing=1
+    else
+        log "$(date '+%F %T') pins unchanged — noop"
+        exit 0
+    fi
+}
+releasing=${releasing:-0}
 
 # ------------------------------------------------------------ user gate --
-if [ "$(id -un)" != "kine" ]; then
+if [ "$anchor" = 0 ]; then
     if [ -t 0 ] || [ -e /dev/tty ]; then
-        printf 'depot-flatten: pins moved (%s). Sync + test + push now? [y/N] ' "${bumping%% *}"
+        printf 'depot-flatten: pins moved (%s) — sync, test and push to %s now? [y/N] ' "${bumping%% *}" "$branch"
         read -r ans < /dev/tty || ans=""
     else
-        warn "depot-flatten: user '$(id -un)' and no tty to confirm — noop."
+        log "$(date '+%F %T') user '$user', no tty to confirm — noop"
         exit 0
     fi
     case "$ans" in y|Y|yes|YES) ;; *) log "$(date '+%F %T') user declined — noop"; exit 0 ;; esac
 fi
 
 # ----------------------------------------------------------------- sync --
+if [ "$releasing" != 1 ]; then
 {
-    echo "== $(date '+%F %T') sync dots@$(git -C "$DOTS" rev-parse --short HEAD) — pins: $bumping"
+    echo "== $(date '+%F %T') sync dots@$(git -C "$DOTS" rev-parse --short HEAD) — pins: $bumping (branch $branch)"
     if [ ! -e "$DEPOT/.git" ] || [ -n "$(git -C "$DEPOT" status --porcelain --ignore-submodules=all 2>/dev/null)" ]; then
         if [ ! -e "$DEPOT/.git" ]; then
             echo "   depot checkout missing at $DEPOT — clone + submodule update --init first"
@@ -114,12 +169,13 @@ fi
 } 2>&1 | tee -a "$LOG"
 sync_rc=${PIPESTATUS[0]}
 [ "$sync_rc" -eq 0 ] || { warn "depot-flatten: sync did not complete — release aborted (nothing pushed). Log: $LOG"; exit 1; }
+fi
 
 # ------------------------------------------------------------- tests/CI --
 # A submodule "has tests / ci" when: a Makefile `test:` target, a
-# package.json test script (run via bun when bun.lock exists, else npm),
-# or cargo tests. CI-only repos (workflows, no runnable local tests) are
-# left to their CI and do not block the push.
+# package.json test script (bun when bun.lock exists, else npm), or
+# cargo. CI-only repos skip local runs and do not block the push.
+if [ "$releasing" != 1 ]; then
 failed=""
 for name in $bumping; do
     repo="$DEV/system/depot/$name"
@@ -147,7 +203,7 @@ for name in $bumping; do
     if [ "$rc" -ne 0 ]; then
         failed+="$name "
         warn ""
-        warn "✗ $name: tests FAILED — https://github.com/akinevz2/$name"
+        warn "✗ $name: tests FAILED — $url"
         warn "  fix the submodule, then complete the release with:"
         warn "    $DONE_CMD"
         warn ""
@@ -159,12 +215,15 @@ if [ -n "$failed" ]; then
     warn "depot-flatten: NOT pushed — failing: ${failed% }. Local sync commits remain in system/depot."
     exit 1
 fi
+fi  # releasing != 1
+
 if [ "${DEPOT_FLATTEN_PUSH:-1}" != 1 ]; then
     echo "release kept local (DEPOT_FLATTEN_PUSH=0); to push: $DONE_CMD" | tee -a "$LOG"
     exit 0
 fi
-git -C "$DEV/system/depot" push --quiet \
-    && echo "   pushed depot" | tee -a "$LOG" \
+
+git -C "$DEPOT" push --quiet origin "HEAD:refs/heads/$branch" \
+    && echo "   pushed depot → $branch" | tee -a "$LOG" \
     || { warn "depot-flatten: depot push failed"; exit 1; }
 
 if [ -z "$(git -C "$DEV" status --porcelain)" ] && ! git -C "$DEV" diff --quiet -- system/depot 2>/dev/null; then
@@ -172,13 +231,13 @@ if [ -z "$(git -C "$DEV" status --porcelain)" ] && ! git -C "$DEV" diff --quiet 
     git -C "$DEV" commit -q --no-verify \
         -m "system/depot: flatten-sync from ~/dots@$(git -C "$DOTS" rev-parse --short HEAD)"
     echo "   bumped ~/development gitlink" | tee -a "$LOG"
-    if ! git -C "$DEV" push --quiet; then
-        warn "development push failed — run: git -C ~/development push"
+    if ! git -C "$DEV" push --quiet origin "HEAD:refs/heads/$branch"; then
+        warn "development push failed — push $branch in ~/development by hand"
     else
-        echo "   pushed ~/development" | tee -a "$LOG"
+        echo "   pushed ~/development → $branch" | tee -a "$LOG"
     fi
 elif [ -n "$(git -C "$DEV" status --porcelain)" ]; then
-    warn "~/development dirty — gitlink NOT bumped; run '$DONE_CMD' after committing local work"
+    warn "~/development dirty — gitlink NOT bumped; commit local work, then re-fire with: $DONE_CMD"
 fi
 
-echo "== $(date '+%F %T') release complete (~/dots@$(git -C "$DOTS" rev-parse --short HEAD))" | tee -a "$LOG"
+echo "== $(date '+%F %T') release complete → $branch (~/dots@$(git -C "$DOTS" rev-parse --short HEAD))" | tee -a "$LOG"
