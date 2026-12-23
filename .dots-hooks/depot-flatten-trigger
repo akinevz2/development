@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# depot-flatten-trigger — automatic depot release machinery, fired by the
+# post-merge / post-rewrite / post-commit hooks of the ~/dots checkout.
+#
+# Guards (refuse outright, with a clear warning):
+#   a) ~/development exists and system/dots origin == ~/dots origin
+#   b) user is not "kine" → interactive confirm on /dev/tty; on refusal
+#      or no tty → clean no-op
+#
+# Flow:
+#   quick pin-diff → run flatten-sync → run each *changed* submodule's
+#   tests/CI locally → all green: push depot + bump/push ~/development
+#   gitlink. Any red: print the repo URL and the one command to run to
+#   complete the release after fixing that submodule; nothing is pushed.
+#
+# All output also lands in ~/.local/state/depot-flatten.log.
+
+set -uo pipefail
+
+# hook hygiene: git exports GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE etc. to
+# hooks; those override `git -C <path>` and would make every repo probe
+# hit the dots repo. Strip them all.
+if v=$(git rev-parse --local-env-vars 2>/dev/null); then
+    for var in $v; do unset "$var"; done
+fi
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_PREFIX
+
+DOTS="${DEPOT_FLATTEN_DOTS:-$HOME/dots}"
+DEV="${DEPOT_FLATTEN_DEV:-$HOME/development}"
+DEPOT="$DEV/system/depot"
+LOGDIR="$HOME/.local/state"
+LOG="$LOGDIR/depot-flatten.log"
+LOCK="$LOGDIR/depot-flatten.lock"
+SYNC="$DEV/system/depot/scripts/flatten-sync.sh"
+DONE_CMD='cd ~/development/system/depot && make depot-flatten PUSH=1'
+
+mkdir -p "$LOGDIR"
+cd "$DOTS" 2>/dev/null || exit 0
+exec 9>"$LOCK"
+
+say()  { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$LOG"; }
+log()  { printf '%s\n' "$*" >> "$LOG"; }
+warn() { printf '%s\n' "$*" >&2;   printf '%s\n' "$*" >> "$LOG"; }
+
+norm_url() {
+    # fold ssh:/https: URLs into a comparable host/path form
+    printf '%s\n' "$1" \
+        | sed -E 's#^(ssh://)?git@([^:/]+)[:/]#https://\2/#; s#^git@([^:/]+)[:/]#https://\1/#; s#^https?://##; s#\.git$##; s#/$##'
+}
+
+# ---------------------------------------------------------------- guards --
+if [ ! -d "$DEV/.git" ] || [ ! -e "$DEV/system/dots/.git" ]; then
+    warn "depot-flatten: $DEV (or $DEV/system/dots) is missing — the auto-sync needs the development checkout."
+    warn "depot-flatten: clone akinevz2/development there, or run '$DONE_CMD' manually."
+    exit 0
+fi
+dots_url=$(git -C "$DOTS" remote get-url origin 2>/dev/null) || dots_url=""
+dots_url=$(norm_url "$dots_url")
+devdots_url=$(git -C "$DEV/system/dots" remote get-url origin 2>/dev/null) || devdots_url=""
+devdots_url=$(norm_url "$devdots_url")
+if [ -z "$dots_url" ] || [ "$dots_url" != "$devdots_url" ]; then
+    warn "depot-flatten: REFUSING to sync — origin mismatch."
+    warn "  ~/dots                origin: ${dots_url:-<none>}"
+    warn "  $DEV/system/dots origin: ${devdots_url:-<none>}"
+    warn "This checkout does not track what development's system/dots tracks; fix the remote (or clone the right repo) first."
+    exit 0
+fi
+[ -x "$SYNC" ] || warn "depot-flatten: $SYNC missing — run 'git pull' inside system/depot."
+
+# ------------------------------------------------------- quick pin check --
+bumping=$(python3 - "$DOTS" "$DEV/system/depot" <<'EOF'
+import configparser, subprocess, sys
+dots, depot = sys.argv[1], sys.argv[2]
+cp = configparser.ConfigParser(); cp.read(f"{dots}/.gitmodules")
+def sha(repo, path):
+    out = subprocess.run(["git","-C",repo,"ls-files","-s","--",path],capture_output=True,text=True).stdout.split()
+    return out[1] if out else None
+changed = []
+for s in cp.sections():
+    path = cp[s]["path"]; name = path.split("/")[-1]
+    if sha(dots, path) != sha(depot, name):
+        changed.append(name)
+print(" ".join(changed))
+EOF
+) || bumping=""
+[ -n "${bumping// /}" ] || { log "$(date '+%F %T') pins unchanged — noop"; exit 0; }
+
+# ------------------------------------------------------------ user gate --
+if [ "$(id -un)" != "kine" ]; then
+    if [ -t 0 ] || [ -e /dev/tty ]; then
+        printf 'depot-flatten: pins moved (%s). Sync + test + push now? [y/N] ' "${bumping%% *}"
+        read -r ans < /dev/tty || ans=""
+    else
+        warn "depot-flatten: user '$(id -un)' and no tty to confirm — noop."
+        exit 0
+    fi
+    case "$ans" in y|Y|yes|YES) ;; *) log "$(date '+%F %T') user declined — noop"; exit 0 ;; esac
+fi
+
+# ----------------------------------------------------------------- sync --
+{
+    echo "== $(date '+%F %T') sync dots@$(git -C "$DOTS" rev-parse --short HEAD) — pins: $bumping"
+    if [ ! -e "$DEPOT/.git" ] || [ -n "$(git -C "$DEPOT" status --porcelain --ignore-submodules=all 2>/dev/null)" ]; then
+        if [ ! -e "$DEPOT/.git" ]; then
+            echo "   depot checkout missing at $DEPOT — clone + submodule update --init first"
+        else
+            echo "   depot tree dirty — flatten-sync refused:"
+            git -C "$DEPOT" status --porcelain --ignore-submodules=all
+            echo "   after fixing, run: $DONE_CMD"
+        fi
+        exit 1
+    fi
+    DOTS="$DOTS" "$SYNC"
+} 2>&1 | tee -a "$LOG"
+sync_rc=${PIPESTATUS[0]}
+[ "$sync_rc" -eq 0 ] || { warn "depot-flatten: sync did not complete — release aborted (nothing pushed). Log: $LOG"; exit 1; }
+
+# ------------------------------------------------------------- tests/CI --
+# A submodule "has tests / ci" when: a Makefile `test:` target, a
+# package.json test script (run via bun when bun.lock exists, else npm),
+# or cargo tests. CI-only repos (workflows, no runnable local tests) are
+# left to their CI and do not block the push.
+failed=""
+for name in $bumping; do
+    repo="$DEV/system/depot/$name"
+    [ -d "$repo" ] || repo="$DOTS"/*/"$name" 2>/dev/null
+    url=$(git -C "$DOTS" config -f "$DOTS/.gitmodules" --get-regexp "\.path$" | while read -r k v; do [ "${v##*/}" = "$name" ] && git -C "$DOTS" config -f "$DOTS/.gitmodules" "${k%.path}.url"; done | head -1)
+    [ -n "$url" ] || url="https://github.com/akinevz2/$name"
+    echo "-- $name: testing ($url)" | tee -a "$LOG"
+    if [ -f "$repo/Makefile" ] && grep -qE '^test:' "$repo/Makefile"; then
+        ( cd "$repo" && make test ) 2>&1 | tee -a "$LOG"
+        rc=${PIPESTATUS[0]}
+    elif [ -f "$repo/package.json" ] && grep -q '"test"' "$repo/package.json"; then
+        if ls "$repo"/bun.lockb "$repo"/bun.lock >/dev/null 2>&1; then
+            ( cd "$repo" && bun run test ) 2>&1 | tee -a "$LOG"
+        else
+            ( cd "$repo" && npm test --silent ) 2>&1 | tee -a "$LOG"
+        fi
+        rc=${PIPESTATUS[0]}
+    elif command -v cargo >/dev/null && [ -f "$repo/Cargo.toml" ]; then
+        ( cd "$repo" && cargo test --quiet ) 2>&1 | tee -a "$LOG"
+        rc=${PIPESTATUS[0]}
+    else
+        echo "   no runnable local tests (CI will verify)" | tee -a "$LOG"
+        rc=0
+    fi
+    if [ "$rc" -ne 0 ]; then
+        failed+="$name "
+        warn ""
+        warn "✗ $name: tests FAILED — https://github.com/akinevz2/$name"
+        warn "  fix the submodule, then complete the release with:"
+        warn "    $DONE_CMD"
+        warn ""
+    fi
+done
+
+# ---------------------------------------------------------------- push --
+if [ -n "$failed" ]; then
+    warn "depot-flatten: NOT pushed — failing: ${failed% }. Local sync commits remain in system/depot."
+    exit 1
+fi
+if [ "${DEPOT_FLATTEN_PUSH:-1}" != 1 ]; then
+    echo "release kept local (DEPOT_FLATTEN_PUSH=0); to push: $DONE_CMD" | tee -a "$LOG"
+    exit 0
+fi
+git -C "$DEV/system/depot" push --quiet \
+    && echo "   pushed depot" | tee -a "$LOG" \
+    || { warn "depot-flatten: depot push failed"; exit 1; }
+
+if [ -z "$(git -C "$DEV" status --porcelain)" ] && ! git -C "$DEV" diff --quiet -- system/depot 2>/dev/null; then
+    git -C "$DEV" add system/depot
+    git -C "$DEV" commit -q --no-verify \
+        -m "system/depot: flatten-sync from ~/dots@$(git -C "$DOTS" rev-parse --short HEAD)"
+    echo "   bumped ~/development gitlink" | tee -a "$LOG"
+    if ! git -C "$DEV" push --quiet; then
+        warn "development push failed — run: git -C ~/development push"
+    else
+        echo "   pushed ~/development" | tee -a "$LOG"
+    fi
+elif [ -n "$(git -C "$DEV" status --porcelain)" ]; then
+    warn "~/development dirty — gitlink NOT bumped; run '$DONE_CMD' after committing local work"
+fi
+
+echo "== $(date '+%F %T') release complete (~/dots@$(git -C "$DOTS" rev-parse --short HEAD))" | tee -a "$LOG"
