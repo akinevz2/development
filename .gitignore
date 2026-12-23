@@ -36,10 +36,11 @@ opencode.json
 # Ignore all files inside internet/ directory
 internet/*
 
-# Extra temporary submodules
+# system/: dots and depot are tracked submodules; the rest of
+# system/* is local-only
 system/*
-!system/drop.mjs
-!system/pinch.mjs
+!system/dots
+!system/depot
 !system/keybindings.json
 
 # The npm-publish staging machinery is tracked (publish-dots.sh +
@@ -81,5 +82,4 @@ system/webuser/dist/
 system/webuser/bin/
 system/webuser/
 
-# system/ holds the git worktree of the dots main branch; it is not a submodule
-/system/
+# system/dots and system/depot are tracked submodules (see above)
