@@ -12,6 +12,26 @@ Commits are tracked one-per-feature:
 - When a refactor rewrites a feature, the rewrite clobbers into the same feature commit so history stays one-commit-per-feature.
 - Never let stray files ride along in a feature commit: check `git status --short` before committing, and commit only the paths that belong to the feature.
 
+## system/depot Auto-Release Machinery
+
+`.dots-hooks/` (referenced by `~/dots` via `core.hooksPath=~/development/.dots-hooks`)
+wires the dots checkout's `post-commit` / `post-merge` / `post-rewrite` hooks to
+`~/development/system/depot/scripts/flatten-sync.sh`:
+
+- Every time the `~/dots` pins move (a pull/merge, a rebase, or a publish commit),
+  depot's flattened top-level submodules are re-pinned to the exact commits dots
+  has checked out, committed as `flatten-sync: <names> (~/dots@<sha>)`.
+- Release gates: origin of `~/dots` must match `system/dots` origin (else refuse
+  with a warning); non-`kine` users get an interactive confirm (no tty → no-op);
+  each *changed* submodule with runnable tests (Makefile `test:`, package.json
+  test script via bun/npm, or cargo) must pass locally before anything is pushed.
+  On failure the repo URL and the completion command
+  (`cd ~/development/system/depot && make depot-flatten PUSH=1`) are printed.
+- All green → depot is pushed and the `system/depot` gitlink here is bumped and
+  pushed as its own commit. `DEPOT_FLATTEN_PUSH=0` keeps a run local.
+- Log: `~/.local/state/depot-flatten.log`. A plain `git fetch` alone never
+  triggers anything — pins only move via merge/rebase/commit.
+
 ## Before Synchronizing with ws-rarebox
 
 ### 1. Stage and Review All Changes
