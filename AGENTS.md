@@ -18,6 +18,19 @@ Commits are tracked one-per-feature:
 wires the dots checkout's `post-commit` / `post-merge` / `post-rewrite` hooks to
 `~/development/system/depot/scripts/flatten-sync.sh`:
 
+- Warning tiers: a plain dots user with no `~/development` sees nothing (log
+  only); a misconfigured development stage (missing system/dots, origin
+  mismatch with `~/dots`, stale depot scripts) emits a soft one-line warning
+  and the optional stage is skipped — dots work is never disturbed; a loud
+  warning is reserved for `kine` on the anchor `~/dots` with a misconfigured
+  or missing development checkout.
+- Anyone with a correctly configured development runs the release. Non-`kine`
+  users release to user-named branches: depot and development are pushed to
+  `u/<user>` instead of `main`. Non-kine pushes require a tty confirm. A
+  release withheld after a failed test is auto-resumed (and pushed) by the
+  next hook fire once the fix is in — e.g. `git commit --allow-empty` in
+  `~/dots` re-fires the hook.
+
 - Every time the `~/dots` pins move (a pull/merge, a rebase, or a publish commit),
   depot's flattened top-level submodules are re-pinned to the exact commits dots
   has checked out, committed as `flatten-sync: <names> (~/dots@<sha>)`.
@@ -31,7 +44,6 @@ wires the dots checkout's `post-commit` / `post-merge` / `post-rewrite` hooks to
   pushed as its own commit. `DEPOT_FLATTEN_PUSH=0` keeps a run local.
 - Log: `~/.local/state/depot-flatten.log`. A plain `git fetch` alone never
   triggers anything — pins only move via merge/rebase/commit.
-
 ## Before Synchronizing with ws-rarebox
 
 ### 1. Stage and Review All Changes
