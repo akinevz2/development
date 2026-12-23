@@ -30,3 +30,9 @@
 	path = personal/cinnamon-print
 	url = https://github.com/akinevz2/cinnamon-print.git
 	branch = main
+[submodule "system/dots"]
+	path = system/dots
+	url = https://github.com/akinevz2/doftiles.git
+[submodule "system/depot"]
+	path = system/depot
+	url = https://github.com/akinevz2/depot.git
